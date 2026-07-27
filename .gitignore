@@ -24,6 +24,10 @@ review_queue.jsonl
 # auto-poller dedup log — transient state, regenerated at runtime
 processed.jsonl
 
+# generated technical reports (regenerated from report source; not app code)
+AUTO_COLLECTION_FLOW_REPORT.md
+AUTO_COLLECTION_FLOW_REPORT.pdf
+
 # Claude Code local settings (machine-specific)
 .claude/
 
