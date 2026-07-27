@@ -128,6 +128,10 @@ _PROFILE_FIELDS = [
 _RE_FORM    = re.compile(r"<form[^>]*id=[\"']collectionAdd[\"'].*?</form>", re.S)
 _RE_CONTACT = re.compile(r"name=[\"']contactID[\"'][^>]*value=[\"']([^\"']+)[\"']")
 _RE_LOANNO  = re.compile(r"name=[\"']loanNo[\"'][^>]*value=[\"']([^\"']+)[\"']")
+# NBL's setCollection form carries a per-page CSRF token. value= may sit before
+# or after name= in the tag, so grab the whole <input> then pull value= out of it.
+_RE_TOKEN   = re.compile(r"<input[^>]*name=[\"']secure_token[\"'][^>]*>", re.I)
+_RE_VALUE   = re.compile(r"value=[\"']([^\"']*)[\"']", re.I)
 
 
 def get_repay_info(s, lead_id):
@@ -147,6 +151,7 @@ def get_repay_info(s, lead_id):
         "real_days": None,
         "penalty_days": None,
         "disbursal_date": None,
+        "secure_token": None,
     }
     for key, rx, cast in _PROFILE_FIELDS:
         m = rx.search(html)
@@ -161,6 +166,11 @@ def get_repay_info(s, lead_id):
         lm = _RE_LOANNO.search(body)
         if lm:
             info["loanNo"] = lm.group(1)
+        tm = _RE_TOKEN.search(body)
+        if tm:
+            vm = _RE_VALUE.search(tm.group(0))
+            if vm:
+                info["secure_token"] = vm.group(1)
     return info
 
 

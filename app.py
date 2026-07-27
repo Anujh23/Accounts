@@ -102,6 +102,12 @@ def api_update():
         "contactID": p["contactID"],
         "leadID":    p["leadID"],
     }
+    # NBL's setCollection needs a fresh per-page CSRF token; fetch it
+    # just-in-time from the profile so it's valid at post time. (ELI has none.)
+    if product == "NBL" and not dry_run:
+        info = crm.get_repay_info(core.get_session(product), p["leadID"])
+        if info.get("secure_token"):
+            lead_info["secure_token"] = info["secure_token"]
     payload = core.build_payload(product, cf_amount, p["referenceNo"],
                                  lead_info, status, remark)
     if dry_run:

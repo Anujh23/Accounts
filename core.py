@@ -99,4 +99,10 @@ def build_payload(product, cf_amount, reference_no, lead_info, status, remark):
     if product == "ELI":
         payload["collectionSource"] = "Collection"
         payload["interestAmount"] = "0.00"
+    # NBL's setCollection form carries a per-page CSRF token (secure_token).
+    # Without it NBL silently rejects the write with an empty HTTP 200 body.
+    # ELI has no such field, so this only fires when the caller supplies it.
+    token = lead_info.get("secure_token")
+    if token:
+        payload["secure_token"] = token
     return payload
