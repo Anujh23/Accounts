@@ -1,44 +1,89 @@
 """Postgres-backed persistence for the poller.
 
-Replaces the local-file approach (processed.jsonl / review_queue.jsonl) so
-state survives Render redeploys. Same shape, different storage.
+Connection-POOLED (psycopg2 ThreadedConnectionPool). The previous version
+shared one global connection between the background poller thread and Flask
+request threads; the lock only guarded connection setup, not the cursor, so
+concurrent use raised "another command is already in progress" and those
+errors were swallowed — silently dropping review-queue writes. The pool gives
+each thread its own connection, so writes and reads never collide.
 
-Reads DATABASE_URL from env. Connects lazily and reuses one connection
-(thread-safe with a lock). Auto-creates tables on first use.
+Reads DATABASE_URL from env. Tables auto-created on first use.
 
 Schema:
   poller_processed     - cf_payment_id PK, product, processed_at
-  poller_review_queue  - id PK, ts, product, reason, cf_payment_id, payload jsonb
+  poller_review_queue  - id PK, ts, product, reason, cf_payment_id (unique),
+                         payload jsonb, resolved_at
 """
 import json
 import os
 import threading
+import time
+from contextlib import contextmanager
 
 import psycopg2
 import psycopg2.extras
+from psycopg2 import pool
 
-_conn = None
-_conn_lock = threading.Lock()
+_pool = None
+_pool_lock = threading.Lock()
 _schema_ready = False
 
 
-def _connect():
-    """Open a fresh Postgres connection. Render's connection string already
-    contains sslmode, host, db, etc. We rely on autocommit so each statement
-    commits immediately — no manual BEGIN/COMMIT bookkeeping in callers."""
-    url = os.getenv("DATABASE_URL")
-    if not url:
-        raise RuntimeError("DATABASE_URL not set in environment")
-    conn = psycopg2.connect(url, connect_timeout=10)
-    conn.autocommit = True
-    return conn
+def _get_pool():
+    """Lazily build the connection pool. Render's DATABASE_URL already carries
+    sslmode/host/db, so we just hand it to the pool verbatim."""
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                url = os.getenv("DATABASE_URL")
+                if not url:
+                    raise RuntimeError("DATABASE_URL not set in environment")
+                _pool = pool.ThreadedConnectionPool(
+                    1, 16, dsn=url, connect_timeout=10)
+    return _pool
 
 
-def _ensure_schema(conn):
+def _borrow(p, timeout=10.0):
+    """getconn() that waits for a free connection instead of raising
+    PoolError the instant the pool is momentarily exhausted (a burst of
+    concurrent callers > maxconn). Retries until a connection frees or the
+    timeout elapses."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return p.getconn()
+        except pool.PoolError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+@contextmanager
+def _cursor(dict_rows=False):
+    """Borrow a pooled connection, yield an autocommit cursor, always return
+    the connection. A connection that errored is closed on return so the pool
+    replaces it with a fresh one (no stale-connection reuse)."""
+    p = _get_pool()
+    conn = _borrow(p)
+    broken = False
+    try:
+        conn.autocommit = True
+        factory = psycopg2.extras.RealDictCursor if dict_rows else None
+        with conn.cursor(cursor_factory=factory) as cur:
+            yield cur
+    except psycopg2.Error:
+        broken = True
+        raise
+    finally:
+        p.putconn(conn, close=broken)
+
+
+def _ensure_schema():
     global _schema_ready
     if _schema_ready:
         return
-    with conn.cursor() as cur:
+    with _cursor() as cur:
         cur.execute("""
             CREATE TABLE IF NOT EXISTS poller_processed (
                 cf_payment_id TEXT PRIMARY KEY,
@@ -53,53 +98,42 @@ def _ensure_schema(conn):
                 product       TEXT,
                 reason        TEXT,
                 cf_payment_id TEXT,
-                payload       JSONB
+                payload       JSONB,
+                resolved_at   TIMESTAMPTZ
             );
         """)
-        cur.execute(
-            "CREATE INDEX IF NOT EXISTS idx_review_queue_ts "
-            "ON poller_review_queue (ts DESC);"
-        )
+        # Back-fill the column for tables created before it existed.
+        cur.execute("ALTER TABLE poller_review_queue "
+                    "ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_review_queue_ts "
+                    "ON poller_review_queue (ts DESC);")
+        # Collapse any pre-existing duplicate cf rows (keep newest) so the
+        # unique index below can be created, then let log_review UPSERT.
+        cur.execute("""
+            DELETE FROM poller_review_queue a
+            USING poller_review_queue b
+            WHERE a.cf_payment_id = b.cf_payment_id
+              AND a.cf_payment_id IS NOT NULL
+              AND a.id < b.id;
+        """)
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_review_cf "
+                    "ON poller_review_queue (cf_payment_id) "
+                    "WHERE cf_payment_id IS NOT NULL;")
     _schema_ready = True
 
 
-def _get_conn():
-    """Return a ready-to-use connection. Reconnects if the cached one
-    looks dead. Holds a lock so two threads don't race on reconnect."""
-    global _conn
-    with _conn_lock:
-        if _conn is None or _conn.closed:
-            _conn = _connect()
-            _ensure_schema(_conn)
-            return _conn
-        # Cheap ping — if the connection went away, recreate.
-        try:
-            with _conn.cursor() as cur:
-                cur.execute("SELECT 1")
-        except Exception:
-            try:
-                _conn.close()
-            except Exception:
-                pass
-            _conn = _connect()
-            _ensure_schema(_conn)
-        return _conn
-
-
 def load_processed():
-    """Return all cf_payment_ids already handled. Called once at poller
-    startup to warm the in-memory dedup set."""
-    conn = _get_conn()
-    with conn.cursor() as cur:
+    """All cf_payment_ids already handled — warms the in-memory dedup set."""
+    _ensure_schema()
+    with _cursor() as cur:
         cur.execute("SELECT cf_payment_id FROM poller_processed")
         return {row[0] for row in cur.fetchall()}
 
 
 def mark_processed(cf_payment_id, product):
-    """Insert (or no-op if already present). ON CONFLICT keeps this safe
-    even if two ticks race on the same payment."""
-    conn = _get_conn()
-    with conn.cursor() as cur:
+    """Insert (or no-op if already present)."""
+    _ensure_schema()
+    with _cursor() as cur:
         cur.execute(
             "INSERT INTO poller_processed (cf_payment_id, product) "
             "VALUES (%s, %s) ON CONFLICT (cf_payment_id) DO NOTHING",
@@ -108,28 +142,42 @@ def mark_processed(cf_payment_id, product):
 
 
 def log_review(product, reason, cf_payment_id, payload):
-    """Append one entry to the review queue. payload is the dict of row +
-    extras (lead, original payload, etc.) — stored as jsonb so we can query
-    it later if we want."""
-    conn = _get_conn()
-    with conn.cursor() as cur:
+    """UPSERT one review entry keyed by cf_payment_id. Re-logging the same
+    payment refreshes reason/payload/ts and clears resolved_at instead of
+    creating a duplicate row."""
+    _ensure_schema()
+    with _cursor() as cur:
         cur.execute(
-            "INSERT INTO poller_review_queue (product, reason, cf_payment_id, payload) "
-            "VALUES (%s, %s, %s, %s::jsonb)",
-            (product, reason, cf_payment_id, json.dumps(payload, ensure_ascii=False)),
+            "INSERT INTO poller_review_queue "
+            "  (product, reason, cf_payment_id, payload) "
+            "VALUES (%s, %s, %s, %s::jsonb) "
+            "ON CONFLICT (cf_payment_id) WHERE cf_payment_id IS NOT NULL "
+            "DO UPDATE SET reason = EXCLUDED.reason, "
+            "  payload = EXCLUDED.payload, ts = NOW(), resolved_at = NULL",
+            (product, reason, cf_payment_id,
+             json.dumps(payload, ensure_ascii=False)),
         )
 
 
-def fetch_review_queue(limit=500):
-    """Return recent review entries, newest first. Used by the /api/review-queue
-    endpoint to drive the dashboard's edge-case view."""
-    conn = _get_conn()
-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(
-            "SELECT id, ts, product, reason, cf_payment_id, payload "
-            "FROM poller_review_queue ORDER BY ts DESC LIMIT %s",
-            (limit,),
-        )
+def fetch_review_queue(limit=100, product=None, include_resolved=False):
+    """Recent review entries, newest first. Unresolved-only by default;
+    optional product filter. Paginated (default 100) so the response stays
+    small and fast."""
+    _ensure_schema()
+    sql = ("SELECT id, ts, product, reason, cf_payment_id, payload, resolved_at "
+           "FROM poller_review_queue")
+    conds, args = [], []
+    if not include_resolved:
+        conds.append("resolved_at IS NULL")
+    if product:
+        conds.append("product = %s")
+        args.append(product)
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    sql += " ORDER BY ts DESC LIMIT %s"
+    args.append(limit)
+    with _cursor(dict_rows=True) as cur:
+        cur.execute(sql, args)
         rows = cur.fetchall()
     out = []
     for r in rows:
@@ -139,6 +187,18 @@ def fetch_review_queue(limit=500):
             "product": r["product"],
             "reason": r["reason"],
             "cf_payment_id": r["cf_payment_id"],
+            "resolved_at": (r["resolved_at"].strftime("%Y-%m-%dT%H:%M:%S")
+                            if r["resolved_at"] else None),
             **(r["payload"] or {}),
         })
     return out
+
+
+def mark_resolved(cf_payment_id):
+    """Mark a review entry resolved so it drops out of the default queue.
+    Returns the number of rows updated."""
+    _ensure_schema()
+    with _cursor() as cur:
+        cur.execute("UPDATE poller_review_queue SET resolved_at = NOW() "
+                    "WHERE cf_payment_id = %s", (cf_payment_id,))
+        return cur.rowcount

@@ -7,14 +7,19 @@ payload (default — same dry-run idea as the dashboard).
 
 State (processed cf_payment_ids + review queue entries) is persisted to
 Postgres via db.py so it survives Render redeploys and worker recycles.
-Falls back to in-memory only if DATABASE_URL is unset (degraded mode)."""
+
+Ordering guarantee: a row is marked *processed* only AFTER its outcome
+(a CRM post, a skip, or a review write) has succeeded. So if a review
+write fails, the row is left un-finalized and retried on the next tick —
+it is never silently dropped (the old bug behind "review entries not
+updating")."""
 import json
 import os
 import threading
 import time
 from datetime import date
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 
 import core
 import db
@@ -46,71 +51,77 @@ def _load_processed():
         print(f"[poller] FAILED to load processed from DB: {e}")
 
 
-def _persist_processed(cf_id, product):
-    """Insert into poller_processed table. Best-effort — a DB error here
-    doesn't abort the tick (in-memory set already has it for this run)."""
+def _finalize(cf_id, product):
+    """Mark a row terminally handled: add to the in-memory dedup set, then
+    persist to poller_processed. A persist failure is non-fatal — the
+    in-memory set stops a re-post this run, and the CRM's UTR uniqueness
+    check stops double-posting after a worker recycle."""
+    with _processed_lock:
+        _processed.add(cf_id)
     try:
         db.mark_processed(cf_id, product)
     except Exception as e:
-        print(f"[poller] FAILED to persist {cf_id} to DB: {e}")
+        print(f"[poller:{product}] FAILED to persist processed {cf_id}: {e}")
 
 
-def _log_review(product, reason, row, extras=None):
-    """Write one review entry to Postgres. Caller passes the original Cashfree
-    row plus any extras (lead info, payload) — all bundled into the JSONB blob."""
+def _review(product, cf_id, reason, row, extras=None):
+    """Write/refresh this payment's review entry. RAISES on DB failure so the
+    caller does NOT finalize the row — it will be retried next tick rather
+    than lost."""
     payload = {"row": row}
     if extras:
         payload.update(extras)
-    cf_id = (row or {}).get("cf_payment_id")
-    try:
-        db.log_review(product, reason, cf_id, payload)
-    except Exception as e:
-        print(f"[poller:{product}] FAILED to write review to DB: {e}")
+    db.log_review(product, reason, cf_id, payload)
 
 
 def _process_row(product, row):
     """Match + decide + (maybe) post for one Cashfree row.
-    Returns one of: 'posted', 'dry_run', 'review', 'skip_closed', 'skip_dup'."""
+    Returns one of: 'posted', 'dry_run', 'review', 'skip_closed', 'skip_dup'.
+    May raise (e.g. a DB write failure) — _poll_once catches it and leaves the
+    row un-finalized so the next tick retries it."""
     cf_id = row.get("cf_payment_id")
     if not cf_id:
         return "review"
-    with _processed_lock:
-        if cf_id in _processed:
-            return "skip_dup"
-        _processed.add(cf_id)
-    _persist_processed(cf_id, product)
+    if cf_id in _processed:
+        return "skip_dup"
 
     mobile = (row.get("customer_phone") or "").strip()
     try:
         amount = float(row.get("order_amount"))
     except (TypeError, ValueError):
-        _log_review(product, "bad order_amount", row)
+        _review(product, cf_id, "bad order_amount", row)
+        _finalize(cf_id, product)
         return "review"
     if not mobile:
-        _log_review(product, "no mobile in CF row", row)
+        _review(product, cf_id, "no mobile in CF row", row)
+        _finalize(cf_id, product)
         return "review"
 
     crm = core.PRODUCTS[product]["crm"]
+    s = core.get_session(product)
     try:
-        s = core.get_session(product)
         lead = crm.get_latest_lead(s, mobile)
     except Exception as e:
-        _log_review(product, f"CRM lookup failed: {e}", row)
+        _review(product, cf_id, f"CRM lookup failed: {e}", row)
+        _finalize(cf_id, product)
         return "review"
 
     if not lead:
-        _log_review(product, "no lead found in CRM", row)
+        _review(product, cf_id, "no lead found in CRM", row)
+        _finalize(cf_id, product)
         return "review"
 
     if lead.get("Status") in crm.CLOSED_STATUSES:
         # Already closed by someone — quiet skip, no review entry needed.
+        _finalize(cf_id, product)
         return "skip_closed"
 
     try:
         info = crm.get_repay_info(s, lead["LeadID"])
     except Exception as e:
-        _log_review(product, f"profile fetch failed: {e}", row,
-                    extras={"leadID": lead.get("LeadID")})
+        _review(product, cf_id, f"profile fetch failed: {e}", row,
+                extras={"leadID": lead.get("LeadID")})
+        _finalize(cf_id, product)
         return "review"
 
     info.update(name=lead.get("Name", ""), status=lead.get("Status", ""),
@@ -120,8 +131,9 @@ def _process_row(product, row):
         amount, info.get("repay_amount"),
         info.get("no_of_days"), info.get("real_days"))
     if not ok:
-        _log_review(product, f"decide_action refused: {reason}", row,
-                    extras={"lead": info})
+        _review(product, cf_id, f"decide_action refused: {reason}", row,
+                extras={"lead": info})
+        _finalize(cf_id, product)
         return "review"
 
     payload = core.build_payload(product, amount, cf_id, info, status, remark)
@@ -129,6 +141,7 @@ def _process_row(product, row):
     if not _auto_live():
         print(f"[poller:{product} DRY RUN] would POST setCollection for cf_payment_id={cf_id}:")
         print(json.dumps(payload, indent=2))
+        _finalize(cf_id, product)
         return "dry_run"
 
     print(f"[poller:{product} LIVE] POSTING setCollection for cf_payment_id={cf_id}:")
@@ -136,17 +149,20 @@ def _process_row(product, row):
     try:
         code, body = crm.set_collection(s, payload)
     except Exception as e:
-        _log_review(product, f"set_collection threw: {e}", row,
-                    extras={"payload": payload})
+        _review(product, cf_id, f"set_collection threw: {e}", row,
+                extras={"payload": payload})
+        _finalize(cf_id, product)
         return "review"
 
     if not core.was_accepted(product, code, body):
         print(f"[poller:{product}] CRM REJECTED — HTTP {code}  body={body[:300]!r}")
-        _log_review(product, f"CRM rejected: HTTP {code} body={body[:300]}",
-                    row, extras={"payload": payload})
+        _review(product, cf_id, f"CRM rejected: HTTP {code} body={body[:300]}",
+                row, extras={"payload": payload})
+        _finalize(cf_id, product)
         return "review"
 
     print(f"[poller:{product}] POSTED leadID={info['leadID']} status={status}")
+    _finalize(cf_id, product)
     return "posted"
 
 
@@ -161,13 +177,13 @@ def _poll_once():
     for product in core.PRODUCTS:
         cashfree = core.PRODUCTS[product]["cashfree"]
         counts = {"posted": 0, "dry_run": 0, "review": 0,
-                  "skip_closed": 0, "skip_dup": 0, "rows": 0}
+                  "skip_closed": 0, "skip_dup": 0, "error": 0, "rows": 0}
         try:
             _, rows = cashfree.fetch(today, today, enrich_bank_reference=False,
                                      quiet=True)
         except Exception as e:
             print(f"[poller:{product}] fetch failed: {e}")
-            summary[product] = {**counts, "error": str(e)}
+            summary[product] = {**counts, "error_msg": str(e)}
             continue
         # Dedupe by phone — same logic as dashboard /api/cashfree.
         latest = {}
@@ -180,13 +196,19 @@ def _poll_once():
                 latest[ph] = r
         counts["rows"] = len(latest)
         for row in latest.values():
-            outcome = _process_row(product, row)
+            try:
+                outcome = _process_row(product, row)
+            except Exception as e:
+                # Un-finalized on purpose — retried next tick, never dropped.
+                print(f"[poller:{product}] row {row.get('cf_payment_id')} "
+                      f"error (will retry next tick): {e}")
+                outcome = "error"
             counts[outcome] = counts.get(outcome, 0) + 1
         summary[product] = counts
         print(f"[poller:{product}] posted={counts['posted']} "
               f"review={counts['review']} dry_run={counts['dry_run']} "
               f"skip_closed={counts['skip_closed']} skip_dup={counts['skip_dup']} "
-              f"rows={counts['rows']}")
+              f"error={counts['error']} rows={counts['rows']}")
     elapsed = time.time() - tick_start
     _last_tick_at = time.time()
     _last_tick_summary = summary
@@ -217,15 +239,20 @@ def start_background():
 
 @bp.route("/api/review-queue", methods=["GET"])
 def review_queue():
-    """Review entries from Postgres (newest first) + poller status. Dashboard
-    can hit this to show what auto-skipped and needs human attention."""
+    """Unresolved review entries (newest first) + poller status. Supports
+    ?limit= (default 100), ?product=, and ?include_resolved=1. Sends
+    no-store so the browser never shows a cached copy."""
+    limit = request.args.get("limit", default=100, type=int)
+    product = request.args.get("product")
+    include_resolved = request.args.get("include_resolved") == "1"
     try:
-        entries = db.fetch_review_queue(limit=500)
+        entries = db.fetch_review_queue(limit=limit, product=product,
+                                        include_resolved=include_resolved)
         db_error = None
     except Exception as e:
         entries = []
         db_error = str(e)
-    return jsonify({
+    resp = jsonify({
         "entries": entries,
         "count": len(entries),
         "auto_live": _auto_live(),
@@ -235,3 +262,20 @@ def review_queue():
         "processed_in_memory": len(_processed),
         "db_error": db_error,
     })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@bp.route("/api/review-resolve", methods=["POST"])
+def review_resolve():
+    """Mark a review entry resolved (by cf_payment_id) so it drops out of the
+    default queue view."""
+    body = request.get_json(silent=True) or {}
+    cf = (body.get("cf_payment_id") or "").strip()
+    if not cf:
+        return jsonify({"ok": False, "error": "cf_payment_id required"}), 400
+    try:
+        n = db.mark_resolved(cf)
+        return jsonify({"ok": True, "updated": n})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
