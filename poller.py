@@ -1,9 +1,10 @@
-"""Background polling job — auto-posts Cashfree payments to CRM.
+"""Background polling job — reconciles Cashfree payments against the CRM.
 
 No webhook URL needed. Every POLL_INTERVAL_SECONDS this fetches today's
 Cashfree payments for each product (ELI/NBL), matches them against the
-CRM, and either posts to setCollection (AUTO_LIVE=1) or just logs the
-payload (default — same dry-run idea as the dashboard).
+CRM, decides the collection action, and logs the payload it *would* post.
+Writing collections back to the CRM has been removed — this poller is
+read-only and never posts to setCollection.
 
 State (processed cf_payment_ids + review queue entries) is persisted to
 Postgres via db.py so it survives Render redeploys and worker recycles.
@@ -36,7 +37,9 @@ _last_tick_summary = {}
 
 
 def _auto_live():
-    return os.getenv("AUTO_LIVE", "").strip() == "1"
+    # Posting to the CRM has been removed — the poller is permanently read-only,
+    # so this always reports False regardless of the AUTO_LIVE env var.
+    return False
 
 
 def _load_processed():
@@ -75,8 +78,8 @@ def _review(product, cf_id, reason, row, extras=None):
 
 
 def _process_row(product, row):
-    """Match + decide + (maybe) post for one Cashfree row.
-    Returns one of: 'posted', 'dry_run', 'review', 'skip_closed', 'skip_dup'.
+    """Match + decide + log (read-only, never posts) for one Cashfree row.
+    Returns one of: 'dry_run', 'review', 'skip_closed', 'skip_dup'.
     May raise (e.g. a DB write failure) — _poll_once catches it and leaves the
     row un-finalized so the next tick retries it."""
     cf_id = row.get("cf_payment_id")
@@ -138,32 +141,13 @@ def _process_row(product, row):
 
     payload = core.build_payload(product, amount, cf_id, info, status, remark)
 
-    if not _auto_live():
-        print(f"[poller:{product} DRY RUN] would POST setCollection for cf_payment_id={cf_id}:")
-        print(json.dumps(payload, indent=2))
-        _finalize(cf_id, product)
-        return "dry_run"
-
-    print(f"[poller:{product} LIVE] POSTING setCollection for cf_payment_id={cf_id}:")
+    # Posting to the CRM has been removed — the poller is read-only. It still
+    # matches, decides, and logs the payload it *would* have sent, but never
+    # writes back to ELI/NBL.
+    print(f"[poller:{product} READ-ONLY] would POST setCollection for cf_payment_id={cf_id}:")
     print(json.dumps(payload, indent=2))
-    try:
-        code, body = crm.set_collection(s, payload)
-    except Exception as e:
-        _review(product, cf_id, f"set_collection threw: {e}", row,
-                extras={"payload": payload})
-        _finalize(cf_id, product)
-        return "review"
-
-    if not core.was_accepted(product, code, body):
-        print(f"[poller:{product}] CRM REJECTED — HTTP {code}  body={body[:300]!r}")
-        _review(product, cf_id, f"CRM rejected: HTTP {code} body={body[:300]}",
-                row, extras={"payload": payload})
-        _finalize(cf_id, product)
-        return "review"
-
-    print(f"[poller:{product}] POSTED leadID={info['leadID']} status={status}")
     _finalize(cf_id, product)
-    return "posted"
+    return "dry_run"
 
 
 def _poll_once():

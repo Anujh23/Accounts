@@ -102,31 +102,20 @@ def api_update():
         "contactID": p["contactID"],
         "leadID":    p["leadID"],
     }
-    # NBL's setCollection needs a fresh per-page CSRF token; fetch it
-    # just-in-time from the profile so it's valid at post time. (ELI has none.)
-    if product == "NBL" and not dry_run:
-        info = crm.get_repay_info(core.get_session(product), p["leadID"])
-        if info.get("secure_token"):
-            lead_info["secure_token"] = info["secure_token"]
     payload = core.build_payload(product, cf_amount, p["referenceNo"],
                                  lead_info, status, remark)
-    if dry_run:
-        print(f"[{product} DRY RUN] would POST setCollection:")
-        print(json.dumps(payload, indent=2))
-        return jsonify({
-            "status": 200, "success": True,
-            "body": f"DRY RUN ({product}) — payload logged to terminal, NOT posted to CRM.",
-            "payload": payload,
-            "dry_run": True,
-        })
-    print(f"[{product} LIVE] POSTING setCollection:")
+    # Posting to the CRM has been removed — this endpoint is read-only. It
+    # returns the payload it *would* have posted but never writes to ELI/NBL.
+    print(f"[{product}] setCollection posting is DISABLED — payload preview only:")
     print(json.dumps(payload, indent=2))
-    code, body = crm.set_collection(core.get_session(product), payload)
-    success = core.was_accepted(product, code, body)
-    if not success:
-        print(f"[{product}] CRM REJECTED — HTTP {code}  body={body[:300]!r}")
-    return jsonify({"status": code, "success": success, "body": body[:2000],
-                    "payload": payload, "dry_run": False, "product": product})
+    return jsonify({
+        "status": 200, "success": False, "posting_disabled": True,
+        "body": (f"Collection posting to {product} is disabled — this tool is "
+                 f"read-only. Payload preview returned but NOT posted to CRM."),
+        "payload": payload,
+        "dry_run": dry_run,
+        "product": product,
+    })
 
 
 if __name__ == "__main__":

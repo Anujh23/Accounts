@@ -9,7 +9,6 @@ LOGIN_PAGE  = f"{BASE}/loginindex"
 LOGIN_POST  = f"{BASE}/login/doLogin"
 SEARCH_URL  = f"{BASE}/disbursedDataSearch"
 PROFILE_URL = f"{BASE}/profile/{{}}"
-SETCOLL_URL = f"{BASE}/setCollection"
 DASH_URL    = f"{BASE}/dashboard"
 
 CLOSED_STATUSES = {
@@ -156,5 +155,7 @@ def get_repay_info(s, lead_id):
 
 
 def set_collection(s, payload):
-    r = s.post(SETCOLL_URL, data=payload, timeout=30)
-    return r.status_code, r.text
+    """DISABLED — writing collections back to ELI has been removed. This client
+    is read-only (login / search / profile only). Kept as a guard so any caller
+    that still reaches here fails loudly instead of silently posting to the CRM."""
+    raise RuntimeError("ELI collection posting is disabled — this tool is read-only.")
