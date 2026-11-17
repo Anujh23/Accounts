@@ -233,14 +233,8 @@ HOME = """
 <body>
   <div class="container">
     <h1>Accounts</h1>
-    <div class="subtitle">Reconciliation flow + payment gateway transactions</div>
+    <div class="subtitle">Payment gateway transactions</div>
     <div class="tile-grid">
-      <a class="tile primary" href="/autocollection">
-        <div class="icon">AC</div>
-        <h2>Auto Collection</h2>
-        <p>Reconciliation: ELI, NBL · Cashfree → CRM closure</p>
-        <span class="arrow">→</span>
-      </a>
       {% for slug, p in products.items() %}
         <a class="tile" href="/accounts/{{ slug }}">
           <div class="icon">{{ p.name[:1] }}</div>

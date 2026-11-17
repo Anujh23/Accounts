@@ -1,4 +1,4 @@
-"""ELI CRM client: login, search, profile parse, setCollection."""
+"""ELI CRM client: login, search, profile parse (read-only)."""
 import os
 import re
 import requests
@@ -152,10 +152,3 @@ def get_repay_info(s, lead_id):
         if lm:
             info["loanNo"] = lm.group(1)
     return info
-
-
-def set_collection(s, payload):
-    """DISABLED — writing collections back to ELI has been removed. This client
-    is read-only (login / search / profile only). Kept as a guard so any caller
-    that still reaches here fails loudly instead of silently posting to the CRM."""
-    raise RuntimeError("ELI collection posting is disabled — this tool is read-only.")

@@ -1,4 +1,4 @@
-"""NBL CRM client: login, search, profile parse, setCollection.
+"""NBL CRM client: login, search, profile parse (read-only).
 Reads only NBL_USERNAME / NBL_PASSWORD — never ELI_*."""
 import os
 import re
@@ -171,10 +171,3 @@ def get_repay_info(s, lead_id):
             if vm:
                 info["secure_token"] = vm.group(1)
     return info
-
-
-def set_collection(s, payload):
-    """DISABLED — writing collections back to NBL has been removed. This client
-    is read-only (login / search / profile only). Kept as a guard so any caller
-    that still reaches here fails loudly instead of silently posting to the CRM."""
-    raise RuntimeError("NBL collection posting is disabled — this tool is read-only.")
